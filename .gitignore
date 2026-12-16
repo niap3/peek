@@ -1,3 +1,7 @@
 *.exe
 *.dll
 *.log
+*.obj
+*.res
+mac/Peek.app/
+mac/*.dSYM/

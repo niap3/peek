@@ -1,0 +1,38 @@
+name: Build Peek
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Peek.exe
+        shell: cmd
+        run: build.cmd
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: Peek-windows-x64
+          path: Peek.exe
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Peek.app
+        run: |
+          chmod +x mac/build.sh
+          ./mac/build.sh
+      - name: Zip Peek.app
+        run: |
+          cd mac
+          ditto -c -k --keepParent Peek.app Peek-macos-arm64.zip
+      - name: Upload macOS app
+        uses: actions/upload-artifact@v4
+        with:
+          name: Peek-macos-arm64
+          path: mac/Peek-macos-arm64.zip

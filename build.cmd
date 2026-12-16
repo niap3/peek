@@ -1,6 +1,6 @@
 @echo off
-rem Builds ScreenRecord.exe as a standalone native x64 Win32 executable using
-rem MSVC (Visual Studio / Build Tools). Zero runtime dependencies or NuGet downloads.
+rem Builds Peek.exe as a standalone native x64 Win32 executable with embedded icon
+rem using MSVC (Visual Studio / Build Tools). Zero runtime dependencies.
 setlocal
 set HERE=%~dp0
 
@@ -29,6 +29,7 @@ if not defined VCVARS (
 )
 
 call "%VCVARS%" >nul || exit /b 1
-cl /nologo /O2 /GL /MT /EHsc /utf-8 /W3 /Fe:"%HERE%ScreenRecord.exe" /Fo:"%TEMP%\ScreenRecord.obj" "%HERE%src\main.cpp" /link /LTCG /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF || exit /b 1
-del /q "%TEMP%\ScreenRecord.obj" 2>nul
-echo Built "%HERE%ScreenRecord.exe"
+rc /nologo /fo "%TEMP%\peek.res" "%HERE%windows\peek.rc" || exit /b 1
+cl /nologo /O2 /GL /MT /EHsc /utf-8 /W3 /Fe:"%HERE%Peek.exe" /Fo:"%TEMP%\Peek.obj" "%HERE%windows\main.cpp" "%TEMP%\peek.res" /link /LTCG /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF || exit /b 1
+del /q "%TEMP%\Peek.obj" "%TEMP%\peek.res" 2>nul
+echo Built "%HERE%Peek.exe"

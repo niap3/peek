@@ -1,4 +1,4 @@
-// ScreenRecord: Ultra-fast native Win32/D3D11/WGC/Media Foundation screen recorder.
+// Peek for Windows — ultra-fast native Win32/D3D11/WGC/Media Foundation screen recorder.
 //
 // Win+Shift+R -> instant translucent overlay, drag a box (or Enter / click for
 // whole screen) -> captures Frame #0 immediately (<5ms) via pre-started Windows
@@ -83,7 +83,8 @@ namespace WF = ABI::Windows::Foundation;
 // ── Constants & Messages ─────────────────────────────────────────────────────
 
 static const wchar_t* kDefaultFolder = L"D:\\Screen Recordings";
-static const wchar_t* kMutexName     = L"ScreenRecord.WinShiftR";
+static const wchar_t* kMutexName     = L"Peek.WinShiftR";
+static constexpr UINT IDI_PEEK       = 101;
 
 static constexpr UINT WM_APP_TRAY          = WM_APP + 1;
 static constexpr UINT WM_APP_RECORD_DONE   = WM_APP + 2;
@@ -108,7 +109,7 @@ static void InitClockAndPaths() {
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     wchar_t* slash = wcsrchr(exePath, L'\\');
     if (slash) *(slash + 1) = L'\0';
-    g_logPath = std::wstring(exePath) + L"ScreenRecord.log";
+    g_logPath = std::wstring(exePath) + L"Peek.log";
 
     // Prefer D:\Screen Recordings (matching original); fall back to Videos if D:\ does not exist.
     DWORD attr = GetFileAttributesW(L"D:\\");
@@ -262,7 +263,7 @@ struct SharedEngine {
         int64_t t0 = QpcNow();
         wchar_t tmpPath[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, tmpPath);
-        wcscat_s(tmpPath, L"ScreenRecord_warmup.mp4");
+        wcscat_s(tmpPath, L"Peek_warmup.mp4");
         DeleteFileW(tmpPath);
 
         ComPtr<IMFAttributes> attr;
@@ -1523,7 +1524,7 @@ public:
         WNDCLASSEXW wc = { sizeof(wc) };
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hInst;
-        wc.lpszClassName = L"ScreenRecord.Border";
+        wc.lpszClassName = L"Peek.Border";
         RegisterClassExW(&wc);
 
         hwnd = CreateWindowExW(
@@ -1600,7 +1601,7 @@ public:
         WNDCLASSEXW wc = { sizeof(wc) };
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hInst;
-        wc.lpszClassName = L"ScreenRecord.Pill";
+        wc.lpszClassName = L"Peek.Pill";
         RegisterClassExW(&wc);
 
         font = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
@@ -1690,7 +1691,7 @@ public:
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
-        wc.lpszClassName = L"ScreenRecord.Selector";
+        wc.lpszClassName = L"Peek.Selector";
         RegisterClassExW(&wc);
 
         hwnd = CreateWindowExW(
@@ -1853,7 +1854,7 @@ static void RunAnimationThread(std::atomic<bool>* stopFlag) {
         return DefWindowProcW(h, msg, wp, lp);
     };
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"ScreenRecord.Anim";
+    wc.lpszClassName = L"Peek.Anim";
     RegisterClassExW(&wc);
 
     HWND hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -2042,15 +2043,20 @@ public:
         WNDCLASSEXW wc = { sizeof(wc) };
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hInst;
-        wc.lpszClassName = L"ScreenRecord.Main";
+        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_PEEK));
+        wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_PEEK), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+        wc.lpszClassName = L"Peek.Main";
         RegisterClassExW(&wc);
 
         wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
-        hwnd = CreateWindowExW(0, wc.lpszClassName, L"ScreenRecord", WS_OVERLAPPED,
+        hwnd = CreateWindowExW(0, wc.lpszClassName, L"Peek", WS_OVERLAPPED,
             0, 0, 0, 0, nullptr, nullptr, hInst, this);
 
-        idleIcon = CreateDotIcon(150, 150, 155);
+        idleIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_PEEK), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+        if (!idleIcon) idleIcon = CreateDotIcon(150, 150, 155);
         recIcon  = CreateDotIcon(235, 52, 52);
         busyIcon = CreateDotIcon(240, 180, 40);
 
@@ -2073,7 +2079,7 @@ public:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = idleIcon;
-        wcscpy_s(nid.szTip, L"ScreenRecord: Win+Shift+R");
+        wcscpy_s(nid.szTip, L"Peek: Win+Shift+R");
         Shell_NotifyIconW(NIM_ADD, &nid);
 
         if (!test.enabled) {
@@ -2186,7 +2192,7 @@ private:
         SYSTEMTIME st;
         GetLocalTime(&st);
         wchar_t stem[128];
-        swprintf_s(stem, L"Screen Recording %04u-%02u-%02u at %02u.%02u.%02u",
+        swprintf_s(stem, L"Peek %04u-%02u-%02u at %02u.%02u.%02u",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         std::wstring fullPath = g_outFolder + L"\\" + stem + L".mp4";
         for (int dup = 2; GetFileAttributesW(fullPath.c_str()) != INVALID_FILE_ATTRIBUTES && dup < 100; dup++) {
@@ -2244,7 +2250,7 @@ private:
             session.reset();
         }
         finishing = false;
-        SetTray(idleIcon, L"ScreenRecord: Win+Shift+R");
+        SetTray(idleIcon, L"Peek: Win+Shift+R");
 
         if (!err.empty()) {
             Logf("failed: %s", err.c_str());
@@ -2274,7 +2280,7 @@ private:
         AppendMenuW(menu, MF_STRING, IDM_RECORD, session ? L"Stop recording   (Win+Shift+R)" : L"Record   (Win+Shift+R)");
         AppendMenuW(menu, MF_STRING, IDM_OPEN, L"Open recordings folder");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit");
+        AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit Peek");
 
         POINT pt = {};
         GetCursorPos(&pt);
