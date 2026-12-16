@@ -63,6 +63,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "winmm.lib")
@@ -91,10 +92,29 @@ static constexpr UINT WM_APP_RECORD_DONE   = WM_APP + 2;
 static constexpr UINT WM_APP_TEST_START    = WM_APP + 3;
 static constexpr UINT WM_APP_TEST_STOP     = WM_APP + 4;
 
-static constexpr UINT IDM_RECORD = 1001;
-static constexpr UINT IDM_OPEN   = 1002;
-static constexpr UINT IDM_EXIT   = 1003;
-static constexpr int  HOTKEY_ID  = 1;
+static constexpr UINT IDM_RECORD    = 1001;
+static constexpr UINT IDM_OPEN      = 1002;
+static constexpr UINT IDM_EXIT      = 1003;
+static constexpr UINT IDM_SYS_AUDIO = 1004;
+static constexpr UINT IDM_MIC_AUDIO = 1005;
+static constexpr int  HOTKEY_ID     = 1;
+
+static bool LoadPrefBool(const wchar_t* name, bool defaultVal) {
+    DWORD val = 0, sz = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Peek", name, RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+        return val != 0;
+    }
+    return defaultVal;
+}
+
+static void SavePrefBool(const wchar_t* name, bool v) {
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Peek", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        DWORD dw = v ? 1 : 0;
+        RegSetValueExW(hk, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dw), sizeof(dw));
+        RegCloseKey(hk);
+    }
+}
 
 // ── High-resolution clock & logging ──────────────────────────────────────────
 
@@ -516,26 +536,33 @@ struct WgcSession {
     ~WgcSession() { Stop(); }
 };
 
-// ── Pre-warmed WASAPI Loopback Session ───────────────────────────────────────
+// ── Pre-warmed WASAPI Capture (System Audio Loopback OR Default Microphone) ──
 
-struct WasapiLoopback {
+static constexpr UINT32 kMixSampleRate = 48000;
+
+struct WasapiCapture {
     ComPtr<IAudioClient>        client;
     ComPtr<IAudioCaptureClient> capture;
     UINT32                      srcRate = 48000;
     UINT32                      srcChannels = 2;
     UINT32                      srcBits = 32;
     bool                        isFloat = true;
-    UINT32                      outRate = 48000; // 48000 or 44100 (native AAC rates)
+    bool                        isLoopback = true;
     bool                        started = false;
 
-    bool Start() {
+    bool Start(bool loopback) {
+        isLoopback = loopback;
         if (!g_engine.EnsureInitialized() || !g_engine.mmEnum) return false;
         int64_t t0 = QpcNow();
 
+        EDataFlow flow = loopback ? eRender : eCapture;
         ComPtr<IMMDevice> dev;
-        HRESULT hr = g_engine.mmEnum->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+        HRESULT hr = g_engine.mmEnum->GetDefaultAudioEndpoint(flow, eConsole, &dev);
         if (FAILED(hr) || !dev) {
-            Logf("no default speakers (0x%08X)", hr);
+            hr = g_engine.mmEnum->GetDefaultAudioEndpoint(flow, eMultimedia, &dev);
+        }
+        if (FAILED(hr) || !dev) {
+            Logf("no default %s device (0x%08X)", loopback ? "speakers" : "mic", hr);
             return false;
         }
         hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client);
@@ -553,13 +580,12 @@ struct WasapiLoopback {
             auto* ext = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(pwfx);
             isFloat = IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != 0;
         }
-        outRate = (srcRate == 44100) ? 44100 : 48000;
 
-        // 100ms buffer
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, pwfx, nullptr);
+        DWORD streamFlags = loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, 1000000, 0, pwfx, nullptr);
         CoTaskMemFree(pwfx);
         if (FAILED(hr)) {
-            Logf("WASAPI Initialize failed 0x%08X", hr);
+            Logf("WASAPI %s Initialize failed 0x%08X", loopback ? "loopback" : "mic", hr);
             client.Reset();
             return false;
         }
@@ -570,7 +596,8 @@ struct WasapiLoopback {
         if (FAILED(hr)) { capture.Reset(); client.Reset(); return false; }
 
         started = true;
-        Logf("wasapi start %uHz %uch %s %.1fms", srcRate, srcChannels, isFloat ? "f32" : "pcm", QpcToMs(QpcNow() - t0));
+        Logf("wasapi %s start %uHz %uch %ub %s %.1fms",
+            loopback ? "sys" : "mic", srcRate, srcChannels, srcBits, isFloat ? "f32" : "pcm", QpcToMs(QpcNow() - t0));
         return true;
     }
 
@@ -587,49 +614,68 @@ struct WasapiLoopback {
         }
     }
 
-    // Convert captured WASAPI buffer into stereo 16-bit PCM at outRate.
-    void ConvertToStereoPcm16(const BYTE* src, UINT32 numFrames, DWORD flags, std::vector<int16_t>& out) const {
-        UINT32 outFrames = (srcRate == outRate) ? numFrames : (UINT32)((uint64_t)numFrames * outRate / srcRate);
-        if (outFrames == 0) return;
-        size_t oldSize = out.size();
-        out.resize(oldSize + (size_t)outFrames * 2);
-        int16_t* dst = out.data() + oldSize;
+    // Drain available WASAPI packets into interleaved 48kHz stereo float32 frames.
+    void DrainToStereoFloat48k(std::deque<float>& out) const {
+        if (!capture) return;
+        UINT32 pkt = 0;
+        while (SUCCEEDED(capture->GetNextPacketSize(&pkt)) && pkt > 0) {
+            BYTE* src = nullptr;
+            UINT32 numFrames = 0;
+            DWORD flags = 0;
+            if (FAILED(capture->GetBuffer(&src, &numFrames, &flags, nullptr, nullptr))) break;
 
-        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !src) {
-            memset(dst, 0, (size_t)outFrames * 2 * sizeof(int16_t));
-            return;
-        }
+            UINT32 outFrames = (srcRate == kMixSampleRate)
+                ? numFrames
+                : (UINT32)(((uint64_t)numFrames * kMixSampleRate + srcRate / 2) / srcRate);
 
-        auto sampleF32 = [&](UINT32 f, UINT32 ch) -> float {
-            if (isFloat && srcBits == 32) {
-                return reinterpret_cast<const float*>(src)[f * srcChannels + ch];
-            } else if (!isFloat && srcBits == 16) {
-                return reinterpret_cast<const int16_t*>(src)[f * srcChannels + ch] / 32768.0f;
+            if (outFrames > 0) {
+                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !src) {
+                    out.insert(out.end(), (size_t)outFrames * 2, 0.0f);
+                } else {
+                    auto readSample = [&](UINT32 f, UINT32 ch) -> float {
+                        size_t idx = (size_t)f * srcChannels + ch;
+                        if (isFloat && srcBits == 32) {
+                            return reinterpret_cast<const float*>(src)[idx];
+                        } else if (!isFloat && srcBits == 16) {
+                            return reinterpret_cast<const int16_t*>(src)[idx] / 32768.0f;
+                        } else if (!isFloat && srcBits == 32) {
+                            return (float)((double)reinterpret_cast<const int32_t*>(src)[idx] / 2147483648.0);
+                        } else if (!isFloat && srcBits == 24) {
+                            const BYTE* p = src + idx * 3;
+                            int32_t v = (p[0] | (p[1] << 8) | (p[2] << 16));
+                            if (v & 0x800000) v |= ~0xFFFFFF;
+                            return (float)(v / 8388608.0);
+                        }
+                        return 0.0f;
+                    };
+
+                    if (srcRate == kMixSampleRate) {
+                        for (UINT32 i = 0; i < numFrames; i++) {
+                            float L = readSample(i, 0);
+                            float R = (srcChannels == 1) ? L : readSample(i, 1);
+                            out.push_back(L);
+                            out.push_back(R);
+                        }
+                    } else {
+                        // Linear interpolation resample to 48kHz stereo
+                        double ratio = (double)srcRate / (double)kMixSampleRate;
+                        for (UINT32 i = 0; i < outFrames; i++) {
+                            double pos = i * ratio;
+                            UINT32 i0 = (UINT32)pos;
+                            UINT32 i1 = std::min(i0 + 1, numFrames - 1);
+                            float frac = (float)(pos - i0);
+                            if (i0 >= numFrames) { i0 = i1 = numFrames - 1; frac = 0.0f; }
+                            float L = readSample(i0, 0) * (1.0f - frac) + readSample(i1, 0) * frac;
+                            float R = (srcChannels == 1)
+                                ? L
+                                : (readSample(i0, 1) * (1.0f - frac) + readSample(i1, 1) * frac);
+                            out.push_back(L);
+                            out.push_back(R);
+                        }
+                    }
+                }
             }
-            return 0.0f;
-        };
-
-        auto clamp16 = [](float v) -> int16_t {
-            if (v > 1.0f) v = 1.0f;
-            if (v < -1.0f) v = -1.0f;
-            int iv = (int)(v * 32767.0f);
-            if (iv > 32767) iv = 32767;
-            if (iv < -32768) iv = -32768;
-            return (int16_t)iv;
-        };
-
-        for (UINT32 i = 0; i < outFrames; i++) {
-            UINT32 sf = (srcRate == outRate) ? i : (UINT32)((uint64_t)i * srcRate / outRate);
-            if (sf >= numFrames) sf = numFrames - 1;
-            float L = 0.0f, R = 0.0f;
-            if (srcChannels == 1) {
-                L = R = sampleF32(sf, 0);
-            } else {
-                L = sampleF32(sf, 0);
-                R = sampleF32(sf, 1);
-            }
-            dst[i * 2 + 0] = clamp16(L);
-            dst[i * 2 + 1] = clamp16(R);
+            capture->ReleaseBuffer(numFrames);
         }
     }
 
@@ -640,23 +686,25 @@ struct WasapiLoopback {
         client.Reset();
     }
 
-    ~WasapiLoopback() { Stop(); }
+    ~WasapiCapture() { Stop(); }
 };
 
 // ── Speculative Pre-Warm Bundle (started the instant Win+Shift+R is pressed) ─
-// WGC (~45ms) and WASAPI (~220ms) start on SEPARATE threads so clicking/Enter
-// fast NEVER waits on WASAPI initialization!
+// WGC, System Audio, and Mic start on 3 SEPARATE threads so clicking/Enter
+// fast NEVER waits on audio initialization!
 
 struct SpeculativeWarm {
     std::mutex mtx;
     std::thread wgcWorker;
-    std::thread audioWorker;
+    std::thread sysWorker;
+    std::thread micWorker;
     std::unique_ptr<WgcSession> wgc;
-    std::unique_ptr<WasapiLoopback> audio;
+    std::unique_ptr<WasapiCapture> sysAudio;
+    std::unique_ptr<WasapiCapture> micAudio;
     HMONITOR mon = nullptr;
     std::atomic<bool> cancel{false};
 
-    void Begin(HMONITOR targetMon) {
+    void Begin(HMONITOR targetMon, bool wantSys, bool wantMic) {
         Cancel();
         cancel = false;
         mon = targetMon;
@@ -675,19 +723,37 @@ struct SpeculativeWarm {
             RoUninitialize();
         });
 
-        audioWorker = std::thread([this]() {
-            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            g_engine.EnsureInitialized();
-            if (!cancel) {
-                std::unique_ptr<WasapiLoopback> a(new WasapiLoopback());
-                if (a->Start()) {
-                    std::lock_guard<std::mutex> lk(mtx);
-                    if (cancel) a->Stop();
-                    else audio = std::move(a);
+        if (wantSys) {
+            sysWorker = std::thread([this]() {
+                CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                g_engine.EnsureInitialized();
+                if (!cancel) {
+                    std::unique_ptr<WasapiCapture> a(new WasapiCapture());
+                    if (a->Start(true)) {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (cancel) a->Stop();
+                        else sysAudio = std::move(a);
+                    }
                 }
-            }
-            CoUninitialize();
-        });
+                CoUninitialize();
+            });
+        }
+
+        if (wantMic) {
+            micWorker = std::thread([this]() {
+                CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                g_engine.EnsureInitialized();
+                if (!cancel) {
+                    std::unique_ptr<WasapiCapture> m(new WasapiCapture());
+                    if (m->Start(false)) {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (cancel) m->Stop();
+                        else micAudio = std::move(m);
+                    }
+                }
+                CoUninitialize();
+            });
+        }
     }
 
     std::unique_ptr<WgcSession> TakeWgc(HMONITOR targetMon) {
@@ -700,19 +766,27 @@ struct SpeculativeWarm {
         return nullptr;
     }
 
-    std::unique_ptr<WasapiLoopback> TakeAudio() {
-        if (audioWorker.joinable()) audioWorker.join();
+    std::unique_ptr<WasapiCapture> TakeSysAudio() {
+        if (sysWorker.joinable()) sysWorker.join();
         std::lock_guard<std::mutex> lk(mtx);
-        return std::move(audio);
+        return std::move(sysAudio);
+    }
+
+    std::unique_ptr<WasapiCapture> TakeMicAudio() {
+        if (micWorker.joinable()) micWorker.join();
+        std::lock_guard<std::mutex> lk(mtx);
+        return std::move(micAudio);
     }
 
     void Cancel() {
         cancel = true;
         if (wgcWorker.joinable()) wgcWorker.join();
-        if (audioWorker.joinable()) audioWorker.join();
+        if (sysWorker.joinable()) sysWorker.join();
+        if (micWorker.joinable()) micWorker.join();
         std::lock_guard<std::mutex> lk(mtx);
         if (wgc) { wgc->Stop(); wgc.reset(); }
-        if (audio) { audio->Stop(); audio.reset(); }
+        if (sysAudio) { sysAudio->Stop(); sysAudio.reset(); }
+        if (micAudio) { micAudio->Stop(); micAudio.reset(); }
     }
 };
 
@@ -725,6 +799,8 @@ struct RecordingOptions {
     bool         fixedFramerate = true;
     bool         fragmented = true;
     bool         useDesktopDuplication = false;
+    bool         recordSystemAudio = true;
+    bool         recordMic = true;
     std::wstring outputPath;
 };
 
@@ -747,8 +823,9 @@ struct PoolSlot {
 
 struct RecordingSession {
     RecordingOptions opts;
-    std::unique_ptr<WgcSession>     wgc;
-    std::unique_ptr<WasapiLoopback> audio;
+    std::unique_ptr<WgcSession>    wgc;
+    std::unique_ptr<WasapiCapture> sysAudio;
+    std::unique_ptr<WasapiCapture> micAudio;
 
     // Optional DXGI Desktop Duplication (--dd)
     ComPtr<IDXGIOutputDuplication> ddDupl;
@@ -1041,7 +1118,8 @@ struct RecordingSession {
         if (audioThread.joinable()) audioThread.join();
         if (encoderThread.joinable()) encoderThread.join();
         if (wgc) { wgc->Stop(); wgc.reset(); }
-        if (audio) { audio->Stop(); audio.reset(); }
+        if (sysAudio) { sysAudio->Stop(); sysAudio.reset(); }
+        if (micAudio) { micAudio->Stop(); micAudio.reset(); }
         cachedPiv.Reset();
         cachedPivTex = nullptr;
         vp.Reset();
@@ -1190,24 +1268,50 @@ private:
         DWORD taskIdx = 0;
         HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
+        // Take pre-warmed audio streams (or discard if user toggled off)
         if (warm) {
-            audio = warm->TakeAudio();
+            auto preSys = warm->TakeSysAudio();
+            auto preMic = warm->TakeMicAudio();
+            if (opts.recordSystemAudio) sysAudio = std::move(preSys);
+            else if (preSys) preSys->Stop();
+            if (opts.recordMic) micAudio = std::move(preMic);
+            else if (preMic) preMic->Stop();
         }
-        if (!audio && !stopping.load(std::memory_order_acquire)) {
-            audio.reset(new WasapiLoopback());
-            if (!audio->Start()) audio.reset();
-        }
-        if (audio) audio->Flush();
 
+        // Start any requested stream that wasn't already pre-warmed (in parallel if both!)
+        bool needSys = opts.recordSystemAudio && !sysAudio && !stopping.load(std::memory_order_acquire);
+        bool needMic = opts.recordMic && !micAudio && !stopping.load(std::memory_order_acquire);
+        if (needSys && needMic) {
+            std::thread tm([this]() {
+                CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                std::unique_ptr<WasapiCapture> m(new WasapiCapture());
+                if (m->Start(false)) micAudio = std::move(m);
+                CoUninitialize();
+            });
+            std::unique_ptr<WasapiCapture> s(new WasapiCapture());
+            if (s->Start(true)) sysAudio = std::move(s);
+            tm.join();
+        } else if (needSys) {
+            std::unique_ptr<WasapiCapture> s(new WasapiCapture());
+            if (s->Start(true)) sysAudio = std::move(s);
+        } else if (needMic) {
+            std::unique_ptr<WasapiCapture> m(new WasapiCapture());
+            if (m->Start(false)) micAudio = std::move(m);
+        }
+
+        if (sysAudio) sysAudio->Flush();
+        if (micAudio) micAudio->Flush();
+
+        bool anyAudio = (sysAudio != nullptr) || (micAudio != nullptr);
         {
             std::lock_guard<std::mutex> lk(audioReadyMtx);
-            audioEnabled = (audio != nullptr);
-            audioRate = audio ? audio->outRate : 48000;
+            audioEnabled = anyAudio;
+            audioRate = kMixSampleRate;
             audioReady = true;
         }
         audioReadyCv.notify_all();
 
-        if (!audio) {
+        if (!anyAudio) {
             if (avrt) AvRevertMmThreadCharacteristics(avrt);
             CoUninitialize();
             {
@@ -1218,69 +1322,68 @@ private:
             return;
         }
 
-        const UINT32 rate = audio->outRate;
+        // Clock-locked 48 kHz stereo real-time mixer (emits clean 10ms chunks synced to t0Qpc)
+        const UINT32 rate = kMixSampleRate;
+        const size_t chunkFrames = rate / 100; // 480 frames = 10ms
+        const size_t maxRingSamples = (size_t)(rate / 12) * 2; // ~83ms anti-drift cap
         int64_t samplesEmitted = 0;
-        std::vector<int16_t> buf;
-        buf.reserve(rate / 10 * 2);
+
+        std::deque<float> sysRing;
+        std::deque<float> micRing;
+
+        auto softLimitTo16 = [](float v) -> int16_t {
+            // Transparent below 0.92; smooth soft knee above to prevent harsh clipping when mixing loud sys+mic
+            if (v > 0.92f) v = 0.92f + 0.08f * tanhf((v - 0.92f) / 0.08f);
+            else if (v < -0.92f) v = -0.92f + 0.08f * tanhf((v + 0.92f) / 0.08f);
+            int iv = (int)(v * 32767.0f);
+            if (iv > 32767) iv = 32767;
+            if (iv < -32768) iv = -32768;
+            return (int16_t)iv;
+        };
 
         while (!stopping.load(std::memory_order_acquire)) {
-            buf.clear();
-            UINT32 pkt = 0;
-            while (SUCCEEDED(audio->capture->GetNextPacketSize(&pkt)) && pkt > 0) {
-                BYTE* data = nullptr;
-                UINT32 frames = 0;
-                DWORD flags = 0;
-                if (FAILED(audio->capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
-                audio->ConvertToStereoPcm16(data, frames, flags, buf);
-                audio->capture->ReleaseBuffer(frames);
-            }
+            if (sysAudio) sysAudio->DrainToStereoFloat48k(sysRing);
+            if (micAudio) micAudio->DrainToStereoFloat48k(micRing);
+
+            // Prevent unbounded latency drift if a device's hardware clock runs slightly fast
+            while (sysRing.size() > maxRingSamples) { sysRing.pop_front(); sysRing.pop_front(); }
+            while (micRing.size() > maxRingSamples) { micRing.pop_front(); micRing.pop_front(); }
 
             int64_t elapsedHns = QpcToHns(QpcNow() - t0Qpc);
             int64_t expectedSamples = (elapsedHns * rate) / 10000000LL;
+            int64_t deficit = expectedSamples - samplesEmitted;
 
-            if (!buf.empty()) {
-                int64_t gotFrames = (int64_t)(buf.size() / 2);
-                // If there was a silence gap before audio resumed, pad with silence so A/V stays locked!
-                int64_t gapFrames = (expectedSamples - gotFrames) - samplesEmitted;
-                if (gapFrames > (int64_t)(rate / 50)) { // > 20ms gap
-                    QueuedAudio sil;
-                    sil.pcm.assign((size_t)gapFrames * 2, 0);
-                    sil.ptsHns = (samplesEmitted * 10000000LL) / rate;
-                    sil.durHns = (gapFrames * 10000000LL) / rate;
-                    samplesEmitted += gapFrames;
-                    {
-                        std::lock_guard<std::mutex> lk(qMtx);
-                        aQueue.push_back(std::move(sil));
+            if (deficit >= (int64_t)chunkFrames) {
+                size_t emitFrames = (size_t)deficit;
+                QueuedAudio qa;
+                qa.pcm.resize(emitFrames * 2);
+
+                for (size_t i = 0; i < emitFrames; i++) {
+                    float sL = 0.0f, sR = 0.0f;
+                    if (sysRing.size() >= 2) {
+                        sL = sysRing.front(); sysRing.pop_front();
+                        sR = sysRing.front(); sysRing.pop_front();
                     }
-                    qCv.notify_one();
+                    float mL = 0.0f, mR = 0.0f;
+                    if (micRing.size() >= 2) {
+                        mL = micRing.front(); micRing.pop_front();
+                        mR = micRing.front(); micRing.pop_front();
+                    }
+                    qa.pcm[i * 2 + 0] = softLimitTo16(sL + mL);
+                    qa.pcm[i * 2 + 1] = softLimitTo16(sR + mR);
                 }
 
-                QueuedAudio qa;
-                qa.pcm = std::move(buf);
                 qa.ptsHns = (samplesEmitted * 10000000LL) / rate;
-                qa.durHns = (gotFrames * 10000000LL) / rate;
-                samplesEmitted += gotFrames;
+                qa.durHns = ((int64_t)emitFrames * 10000000LL) / rate;
+                samplesEmitted += (int64_t)emitFrames;
+
                 {
                     std::lock_guard<std::mutex> lk(qMtx);
                     aQueue.push_back(std::move(qa));
                 }
                 qCv.notify_one();
             } else {
-                // WASAPI loopback emits no packets during system silence — synthesize gapless silence!
-                int64_t deficit = expectedSamples - samplesEmitted;
-                if (deficit >= (int64_t)(rate / 100)) { // >= 10ms
-                    QueuedAudio sil;
-                    sil.pcm.assign((size_t)deficit * 2, 0);
-                    sil.ptsHns = (samplesEmitted * 10000000LL) / rate;
-                    sil.durHns = (deficit * 10000000LL) / rate;
-                    samplesEmitted += deficit;
-                    {
-                        std::lock_guard<std::mutex> lk(qMtx);
-                        aQueue.push_back(std::move(sil));
-                    }
-                    qCv.notify_one();
-                }
-                Sleep(8);
+                Sleep(5);
             }
         }
 
@@ -2012,6 +2115,8 @@ struct TestConfig {
     bool showFrame = true;
     bool anim = false;
     bool warm = false;
+    bool sysAudio = true;
+    bool micAudio = true;
 };
 
 class App {
@@ -2022,6 +2127,9 @@ public:
     HICON idleIcon = nullptr, recIcon = nullptr, busyIcon = nullptr;
     bool hotkeyRegistered = false;
     UINT wmTaskbarCreated = 0;
+
+    bool recordSystemAudio = true;
+    bool recordMic = true;
 
     BorderWindow    border;
     PillWindow      pill;
@@ -2039,6 +2147,8 @@ public:
     int Run(HINSTANCE inst, const TestConfig& tc) {
         hInst = inst;
         test = tc;
+        recordSystemAudio = tc.enabled ? tc.sysAudio : LoadPrefBool(L"SystemAudio", true);
+        recordMic         = tc.enabled ? tc.micAudio : LoadPrefBool(L"Microphone", true);
 
         WNDCLASSEXW wc = { sizeof(wc) };
         wc.lpfnWndProc = WndProc;
@@ -2154,11 +2264,11 @@ private:
             return;
         }
         int64_t t0 = QpcNow();
-        // Speculatively pre-start WGC + WASAPI on cursor's monitor WHILE user drags/clicks!
+        // Speculatively pre-start WGC + enabled audio streams on cursor's monitor WHILE user drags/clicks!
         POINT pt = {};
         GetCursorPos(&pt);
         HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        warm.Begin(hm);
+        warm.Begin(hm, recordSystemAudio, recordMic);
 
         selector.Open();
         Logf("selector open %.1fms", QpcToMs(QpcNow() - t0));
@@ -2211,6 +2321,8 @@ private:
         ro.fixedFramerate = test.enabled ? test.fixed : true;
         ro.fragmented = test.enabled ? test.fragmented : true;
         ro.useDesktopDuplication = test.enabled ? test.useDD : false;
+        ro.recordSystemAudio = recordSystemAudio;
+        ro.recordMic = recordMic;
         ro.outputPath = fullPath;
 
         // Show RED recording border IMMEDIATELY (no amber wait!)
@@ -2277,7 +2389,17 @@ private:
 
     void ShowTrayMenu() {
         HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, IDM_RECORD, session ? L"Stop recording   (Win+Shift+R)" : L"Record   (Win+Shift+R)");
+        UINT recFlags = MF_STRING | (finishing ? MF_GRAYED : 0);
+        AppendMenuW(menu, recFlags, IDM_RECORD, session ? L"Stop recording   (Win+Shift+R)" : L"Record   (Win+Shift+R)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+        UINT audioDisable = (session || finishing) ? MF_GRAYED : 0;
+        AppendMenuW(menu, MF_STRING | (recordSystemAudio ? MF_CHECKED : MF_UNCHECKED) | audioDisable,
+            IDM_SYS_AUDIO, L"System audio");
+        AppendMenuW(menu, MF_STRING | (recordMic ? MF_CHECKED : MF_UNCHECKED) | audioDisable,
+            IDM_MIC_AUDIO, L"Microphone");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
         AppendMenuW(menu, MF_STRING, IDM_OPEN, L"Open recordings folder");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit Peek");
@@ -2288,9 +2410,21 @@ private:
         UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(menu);
 
-        if (cmd == IDM_RECORD) Toggle();
-        else if (cmd == IDM_OPEN) ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + g_outFolder + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
-        else if (cmd == IDM_EXIT) PostQuitMessage(0);
+        if (cmd == IDM_RECORD) {
+            Toggle();
+        } else if (cmd == IDM_SYS_AUDIO && !session && !finishing) {
+            recordSystemAudio = !recordSystemAudio;
+            SavePrefBool(L"SystemAudio", recordSystemAudio);
+            Logf("pref SystemAudio=%d", recordSystemAudio ? 1 : 0);
+        } else if (cmd == IDM_MIC_AUDIO && !session && !finishing) {
+            recordMic = !recordMic;
+            SavePrefBool(L"Microphone", recordMic);
+            Logf("pref Microphone=%d", recordMic ? 1 : 0);
+        } else if (cmd == IDM_OPEN) {
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + g_outFolder + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        } else if (cmd == IDM_EXIT) {
+            PostQuitMessage(0);
+        }
     }
 
     static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2348,7 +2482,7 @@ private:
                 std::thread tw([]() { g_engine.WarmUpEncoderOnce(); });
                 tw.join();
                 HMONITOR hm = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
-                self->warm.Begin(hm);
+                self->warm.Begin(hm, self->recordSystemAudio, self->recordMic);
                 Sleep(300); // simulate quick 300ms drag/click
             }
             self->StartRecording(area);
@@ -2393,6 +2527,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             if (wcscmp(argv[i], L"--noframe") == 0) tc.showFrame = false;
             if (wcscmp(argv[i], L"--anim") == 0)    tc.anim = true;
             if (wcscmp(argv[i], L"--warm") == 0)    tc.warm = true;
+            if (wcscmp(argv[i], L"--nosys") == 0)   tc.sysAudio = false;
+            if (wcscmp(argv[i], L"--nomic") == 0)   tc.micAudio = false;
         }
         LocalFree(argv);
         App app;

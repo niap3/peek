@@ -1,15 +1,17 @@
 // Peek for macOS — ultra-fast native ScreenCaptureKit + VideoToolbox H.264 screen recorder.
 //
 // Cmd+Shift+R -> instant translucent live overlay (<2ms), drag an area (or Return / click
-// for whole screen) -> GPU ScreenCaptureKit capture + hardware VideoToolbox H.264 & native
-// system audio loopback -> Cmd+Shift+R stops, finalizes fragmented MP4 (~20ms), and copies
-// the file straight to the clipboard for Cmd+V.
+// for whole screen) -> GPU ScreenCaptureKit capture + hardware VideoToolbox H.264 +
+// independent System Audio & Microphone toggles (mixed cleanly into one 48kHz AAC track) ->
+// Cmd+Shift+R stops, finalizes fragmented MP4 (~20ms), and copies the file straight to
+// the clipboard for Cmd+V.
 //
 // Zero external dependencies; builds with Apple Command Line Tools (`mac/build.sh`).
 
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
+import CoreAudio
 import CoreGraphics
 import CoreMedia
 import Foundation
@@ -99,17 +101,223 @@ func screenContaining(point: NSPoint) -> NSScreen {
         ?? NSScreen.screens[0]
 }
 
-// MARK: - Capture Engine (ScreenCaptureKit + VideoToolbox Hardware H.264 + System Audio)
+// MARK: - Real-Time 48kHz Stereo Float32 Audio Mixer (System Audio + Mic)
 
-final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
+final class AudioMixer {
+    private let sampleRate: Int64 = 48000
+    private let maxRingFloats = 4800 * 2 // 100ms cap
+    private var sysRing: [Float] = []
+    private var micRing: [Float] = []
+    private var emittedFrames: Int64 = 0
+    private var startPTS: CMTime = .invalid
+    private var formatDesc: CMAudioFormatDescription?
+
+    init() {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        )
+    }
+
+    func setStartPTSIfNeeded(_ pts: CMTime) {
+        if !startPTS.isValid {
+            startPTS = pts
+        }
+    }
+
+    func push(sampleBuffer: CMSampleBuffer, isMic: Bool) {
+        guard let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) else { return }
+        let asbd = asbdPtr.pointee
+        let numFrames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numFrames > 0 else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        var ablSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &ablSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard ablSize > 0 else { return }
+
+        let rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawABL.deallocate() }
+        let ablPtr = rawABL.assumingMemoryBound(to: AudioBufferList.self)
+
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: ablSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let channels = Int(asbd.mChannelsPerFrame)
+
+        var stereo = [Float]()
+        stereo.reserveCapacity(numFrames * 2)
+
+        if isFloat && asbd.mBitsPerChannel == 32 {
+            if isNonInterleaved {
+                guard let b0 = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
+                let b1 = (buffers.count > 1 ? buffers[1].mData : buffers[0].mData)?.assumingMemoryBound(to: Float.self) ?? b0
+                for i in 0..<numFrames {
+                    stereo.append(b0[i])
+                    stereo.append(b1[i])
+                }
+            } else {
+                guard let b0 = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
+                for i in 0..<numFrames {
+                    let l = b0[i * max(1, channels)]
+                    let r = channels > 1 ? b0[i * channels + 1] : l
+                    stereo.append(l)
+                    stereo.append(r)
+                }
+            }
+        } else if !isFloat && asbd.mBitsPerChannel == 16 {
+            guard let b0 = buffers.first?.mData?.assumingMemoryBound(to: Int16.self) else { return }
+            for i in 0..<numFrames {
+                let l = Float(b0[i * max(1, channels)]) / 32768.0
+                let r = channels > 1 ? Float(b0[i * channels + 1]) / 32768.0 : l
+                stereo.append(l)
+                stereo.append(r)
+            }
+        } else {
+            return
+        }
+
+        if isMic {
+            micRing.append(contentsOf: stereo)
+            if micRing.count > maxRingFloats {
+                micRing.removeFirst(micRing.count - maxRingFloats)
+            }
+        } else {
+            sysRing.append(contentsOf: stereo)
+            if sysRing.count > maxRingFloats {
+                sysRing.removeFirst(sysRing.count - maxRingFloats)
+            }
+        }
+    }
+
+    func popMixedSampleBuffer(upToPTS currentPTS: CMTime) -> CMSampleBuffer? {
+        guard startPTS.isValid, let fmtDesc = formatDesc else { return nil }
+        let elapsedSec = CMTimeGetSeconds(CMTimeSubtract(currentPTS, startPTS))
+        guard elapsedSec > 0 else { return nil }
+        let targetFrames = Int64(elapsedSec * Double(sampleRate))
+        let deficit = targetFrames - emittedFrames
+        guard deficit >= 480 else { return nil } // >= 10ms chunk
+
+        let count = Int(min(deficit, 4800))
+        var mixed = [Float](repeating: 0, count: count * 2)
+
+        let sysAvail = sysRing.count / 2
+        let micAvail = micRing.count / 2
+        let sysTake = min(count, sysAvail)
+        let micTake = min(count, micAvail)
+
+        for i in 0..<count {
+            let sL = i < sysTake ? sysRing[i * 2] : 0
+            let sR = i < sysTake ? sysRing[i * 2 + 1] : 0
+            let mL = i < micTake ? micRing[i * 2] : 0
+            let mR = i < micTake ? micRing[i * 2 + 1] : 0
+            mixed[i * 2] = softLimit(sL + mL)
+            mixed[i * 2 + 1] = softLimit(sR + mR)
+        }
+        if sysTake > 0 { sysRing.removeFirst(sysTake * 2) }
+        if micTake > 0 { micRing.removeFirst(micTake * 2) }
+
+        let pts = CMTimeAdd(startPTS, CMTime(value: emittedFrames, timescale: CMTimeScale(sampleRate)))
+        emittedFrames += Int64(count)
+
+        let byteCount = mixed.count * MemoryLayout<Float>.size
+        var blockBuf: CMBlockBuffer?
+        let s1 = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: 0,
+            blockBufferOut: &blockBuf
+        )
+        guard s1 == kCMBlockBufferNoErr, let bb = blockBuf else { return nil }
+
+        let s2 = mixed.withUnsafeBytes { rawPtr -> OSStatus in
+            guard let base = rawPtr.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        guard s2 == kCMBlockBufferNoErr else { return nil }
+
+        var outBuf: CMSampleBuffer?
+        let s3 = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: bb,
+            formatDescription: fmtDesc,
+            sampleCount: count,
+            presentationTimeStamp: pts,
+            packetDescriptions: nil,
+            sampleBufferOut: &outBuf
+        )
+        return (s3 == noErr) ? outBuf : nil
+    }
+
+    @inline(__always)
+    private func softLimit(_ v: Float) -> Float {
+        if v > 0.92 { return 0.92 + 0.08 * tanh((v - 0.92) / 0.08) }
+        if v < -0.92 { return -0.92 + 0.08 * tanh((v + 0.92) / 0.08) }
+        return v
+    }
+}
+
+// MARK: - Capture Engine (ScreenCaptureKit + VideoToolbox Hardware H.264 + System Audio + Mic)
+
+final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     private let videoQueue = DispatchQueue(label: "peek.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "peek.audio", qos: .userInteractive)
     private let stateLock = NSLock()
 
     private var stream: SCStream?
+    private var micSession: AVCaptureSession?
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var audioInput: AVAssetWriterInput?
+
+    private var recordSystemAudio = true
+    private var recordMic = true
+    private var useMixer = false
+    private let mixer = AudioMixer()
 
     private var sessionStarted = false
     private var isStopping = false
@@ -130,9 +338,13 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         content: SCShareableContent,
         screen: NSScreen,
         screenRectAppKit: NSRect,
-        fps: Int
+        fps: Int,
+        wantSystemAudio: Bool,
+        wantMic: Bool
     ) async throws {
         tStartMs = nowMs()
+        recordSystemAudio = wantSystemAudio
+        recordMic = wantMic
 
         let dispID = screen.displayID
         guard let scDisplay = content.displays.first(where: { $0.displayID == dispID })
@@ -140,7 +352,6 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             throw NSError(domain: "Peek", code: 1, userInfo: [NSLocalizedDescriptionKey: "Display not found"])
         }
 
-        // Convert AppKit bottom-left screen rect into display-local top-left points for SCStreamConfiguration.sourceRect
         let sf = screen.frame
         let clamped = screenRectAppKit.intersection(sf)
         guard clamped.width >= 16, clamped.height >= 16 else {
@@ -155,10 +366,18 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         let localYTop = (sf.origin.y + sf.height) - (clamped.origin.y + clamped.height)
         let sourceRect = CGRect(x: localX, y: localYTop, width: clamped.width, height: clamped.height)
 
-        // Exclude our own app so Peek's red border & selector never appear in the recording
         let myPid = ProcessInfo.processInfo.processIdentifier
         let excludedApps = content.applications.filter { $0.processID == myPid }
         let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+
+        // Start mic capture session if requested (and mic device + permission available)
+        var micActive = false
+        if wantMic {
+            micActive = startMicCapture()
+        }
+        recordMic = micActive
+        let anyAudio = recordSystemAudio || recordMic
+        useMixer = recordSystemAudio && recordMic
 
         let config = SCStreamConfiguration()
         config.width = pixelW
@@ -170,12 +389,11 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         config.colorSpaceName = CGColorSpace.sRGB
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.queueDepth = 6
-        config.capturesAudio = true
+        config.capturesAudio = recordSystemAudio
         config.excludesCurrentProcessAudio = true
         config.sampleRate = 48000
         config.channelCount = 2
 
-        // Configure AVAssetWriter with fragmented MP4 + VideoToolbox Hardware H.264 + AAC 192kbps
         let aw = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         aw.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
 
@@ -196,7 +414,7 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 AVVideoExpectedSourceFrameRateKey: fps,
                 AVVideoMaxKeyFrameIntervalKey: fps * 2,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                AVVideoAllowFrameReorderingKey: false // zero B-frame reorder latency -> instant stop
+                AVVideoAllowFrameReorderingKey: false
             ]
         ]
         let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
@@ -206,16 +424,20 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         aw.add(vIn)
 
-        let audioSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 48000,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 192_000
-        ]
-        let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-        aIn.expectsMediaDataInRealTime = true
-        if aw.canAdd(aIn) {
-            aw.add(aIn)
+        var aIn: AVAssetWriterInput?
+        if anyAudio {
+            let audioSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 192_000
+            ]
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            input.expectsMediaDataInRealTime = true
+            if aw.canAdd(input) {
+                aw.add(input)
+                aIn = input
+            }
         }
 
         guard aw.startWriting() else {
@@ -228,11 +450,44 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        if recordSystemAudio {
+            try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        }
         self.stream = scStream
 
         try await scStream.startCapture()
-        Logger.shared.log(String(format: "live in %.1fms (%dx%d %dfps)", nowMs() - tStartMs, pixelW, pixelH, fps))
+        Logger.shared.log(String(format: "live in %.1fms (%dx%d %dfps sys=%d mic=%d)",
+                                 nowMs() - tStartMs, pixelW, pixelH, fps,
+                                 recordSystemAudio ? 1 : 0, recordMic ? 1 : 0))
+    }
+
+    private func startMicCapture() -> Bool {
+        guard let device = AVCaptureDevice.default(for: .audio),
+              let input = try? AVCaptureDeviceInput(device: device) else {
+            Logger.shared.log("no microphone available")
+            return false
+        }
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+        guard session.canAddInput(input) else { return false }
+        session.addInput(input)
+
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48000,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        output.setSampleBufferDelegate(self, queue: audioQueue)
+        guard session.canAddOutput(output) else { return false }
+        session.addOutput(output)
+        session.commitConfiguration()
+        session.startRunning()
+        micSession = session
+        return true
     }
 
     func stop() async -> (URL?, String?) {
@@ -241,12 +496,15 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         isStopping = true
         stateLock.unlock()
 
+        if let ms = micSession {
+            ms.stopRunning()
+            micSession = nil
+        }
         if let scStream = stream {
             try? await scStream.stopCapture()
             stream = nil
         }
 
-        // Drain queues cleanly so no sample appends race with markAsFinished()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             videoQueue.async {
                 self.audioQueue.async {
@@ -311,16 +569,16 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
         switch type {
         case .screen:
-            // Only write complete frames
             guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
                   let statusRaw = attachments.first?[.status] as? Int,
                   statusRaw == SCFrameStatus.complete.rawValue else {
                 stateLock.unlock()
                 return
             }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             if !sessionStarted {
-                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
                 aw.startSession(atSourceTime: pts)
+                mixer.setStartPTSIfNeeded(pts)
                 sessionStarted = true
             }
             if let vIn = videoInput, vIn.isReadyForMoreMediaData {
@@ -334,14 +592,47 @@ final class PeekRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 stateLock.unlock()
                 return
             }
-            if let aIn = audioInput, aIn.isReadyForMoreMediaData {
-                if aIn.append(sampleBuffer) {
-                    audioBuffers += 1
+            if useMixer {
+                mixer.push(sampleBuffer: sampleBuffer, isMic: false)
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                if let mixed = mixer.popMixedSampleBuffer(upToPTS: pts),
+                   let aIn = audioInput, aIn.isReadyForMoreMediaData {
+                    if aIn.append(mixed) { audioBuffers += 1 }
                 }
+            } else if let aIn = audioInput, aIn.isReadyForMoreMediaData {
+                if aIn.append(sampleBuffer) { audioBuffers += 1 }
             }
 
         @unknown default:
             break
+        }
+        stateLock.unlock()
+    }
+
+    // MARK: AVCaptureAudioDataOutputSampleBufferDelegate (Microphone)
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard CMSampleBufferIsValid(sampleBuffer), CMSampleBufferDataIsReady(sampleBuffer) else { return }
+
+        stateLock.lock()
+        if isStopping || !sessionStarted {
+            stateLock.unlock()
+            return
+        }
+        guard let aw = writer, aw.status == .writing else {
+            stateLock.unlock()
+            return
+        }
+
+        if useMixer {
+            mixer.push(sampleBuffer: sampleBuffer, isMic: true)
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            if let mixed = mixer.popMixedSampleBuffer(upToPTS: pts),
+               let aIn = audioInput, aIn.isReadyForMoreMediaData {
+                if aIn.append(mixed) { audioBuffers += 1 }
+            }
+        } else if let aIn = audioInput, aIn.isReadyForMoreMediaData {
+            if aIn.append(sampleBuffer) { audioBuffers += 1 }
         }
         stateLock.unlock()
     }
@@ -513,7 +804,6 @@ final class SelectorView: NSView {
         guard dragStart != nil, let win = window else { return }
         dragStart = nil
         if selectionRect.width < 8 || selectionRect.height < 8 {
-            // Single click: whole screen
             let full = win.screen?.frame ?? win.frame
             onComplete?(true, full)
         } else {
@@ -547,7 +837,7 @@ final class SelectorWindow: NSWindow {
         hasShadow = false
         level = .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        sharingType = .none // invisible to ScreenCaptureKit -> 0ms teardown wait!
+        sharingType = .none
         contentView = selectorView
     }
 
@@ -555,7 +845,7 @@ final class SelectorWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-// MARK: - Subtle Floating Toast (no notification permission prompt needed)
+// MARK: - Subtle Floating Toast
 
 final class ToastWindow: NSWindow {
     private let titleLabel = NSTextField(labelWithString: "")
@@ -660,15 +950,23 @@ struct TestArgs {
     var enabled = false
     var seconds = 3
     var customRect: NSRect?
+    var sysAudio = true
+    var micAudio = true
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
 
+    private static let kPrefSysAudio = "PeekSystemAudio"
+    private static let kPrefMicAudio = "PeekMicrophone"
+
     private var statusItem: NSStatusItem!
     private let idleIcon = makeMenuBarIcon(color: NSColor(red: 0.59, green: 0.59, blue: 0.61, alpha: 1))
     private let recIcon  = makeMenuBarIcon(color: NSColor(red: 0.92, green: 0.20, blue: 0.20, alpha: 1))
     private let busyIcon = makeMenuBarIcon(color: NSColor(red: 0.94, green: 0.71, blue: 0.16, alpha: 1))
+
+    private var recordSystemAudio = true
+    private var recordMic = true
 
     private var selectorWindows: [SelectorWindow] = []
     private let borderWindow = BorderOverlayWindow()
@@ -686,6 +984,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppDelegate.shared = self
         NSApp.setActivationPolicy(.accessory)
 
+        UserDefaults.standard.register(defaults: [
+            Self.kPrefSysAudio: true,
+            Self.kPrefMicAudio: true
+        ])
+        recordSystemAudio = testArgs.enabled ? testArgs.sysAudio : UserDefaults.standard.bool(forKey: Self.kPrefSysAudio)
+        recordMic = testArgs.enabled ? testArgs.micAudio : UserDefaults.standard.bool(forKey: Self.kPrefMicAudio)
+
         toastWindow.onClick = { [weak self] in
             if let url = self?.lastFileURL {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -700,7 +1005,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMenuBar()
         registerGlobalHotKey()
 
-        // Warm ScreenCaptureKit IPC once at startup
         Task {
             let t0 = nowMs()
             if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) {
@@ -719,10 +1023,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         let menu = NSMenu()
+        menu.autoenablesItems = false
+
         let recTitle = recorder != nil ? "Stop recording   (⌘⇧R)" : "Record   (⌘⇧R)"
         let recItem = NSMenuItem(title: recTitle, action: #selector(menuToggle), keyEquivalent: "")
         recItem.target = self
+        recItem.isEnabled = !isFinishing
         menu.addItem(recItem)
+
+        menu.addItem(.separator())
+
+        let sysItem = NSMenuItem(title: "System audio", action: #selector(menuToggleSysAudio), keyEquivalent: "")
+        sysItem.target = self
+        sysItem.state = recordSystemAudio ? .on : .off
+        sysItem.isEnabled = (recorder == nil && !isFinishing)
+        menu.addItem(sysItem)
+
+        let micItem = NSMenuItem(title: "Microphone", action: #selector(menuToggleMic), keyEquivalent: "")
+        micItem.target = self
+        micItem.state = recordMic ? .on : .off
+        micItem.isEnabled = (recorder == nil && !isFinishing)
+        menu.addItem(micItem)
+
+        menu.addItem(.separator())
 
         let openItem = NSMenuItem(title: "Open recordings folder", action: #selector(menuOpenFolder), keyEquivalent: "")
         openItem.target = self
@@ -758,6 +1081,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuToggle() { toggle() }
 
+    @objc private func menuToggleSysAudio() {
+        guard recorder == nil && !isFinishing else { return }
+        recordSystemAudio.toggle()
+        UserDefaults.standard.set(recordSystemAudio, forKey: Self.kPrefSysAudio)
+        rebuildMenu()
+    }
+
+    @objc private func menuToggleMic() {
+        guard recorder == nil && !isFinishing else { return }
+        recordMic.toggle()
+        UserDefaults.standard.set(recordMic, forKey: Self.kPrefMicAudio)
+        rebuildMenu()
+    }
+
     @objc private func menuOpenFolder() {
         NSWorkspace.shared.open(recordingsFolder())
     }
@@ -788,7 +1125,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openSelector() {
         let t0 = nowMs()
-        // Speculatively refresh SCShareableContent in background while user drags/clicks!
         prefetchTask?.cancel()
         prefetchTask = Task {
             try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -825,8 +1161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let screen = screenContaining(point: NSPoint(x: rect.midX, y: rect.midY))
         let fps = screen.refreshHz
         let url = nextRecordingURL()
+        let wantSys = recordSystemAudio
+        let wantMic = recordMic
 
-        // Show red border immediately (no amber delay!)
         borderWindow.show(around: rect, on: screen, color: NSColor(red: 0.92, green: 0.20, blue: 0.20, alpha: 1))
         statusItem?.button?.image = recIcon
         statusItem?.button?.toolTip = "Recording at \(fps) fps. Cmd+Shift+R to stop"
@@ -850,7 +1187,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                     self.cachedContent = content
                 }
-                try await rec.start(content: content, screen: screen, screenRectAppKit: rect, fps: fps)
+                try await rec.start(
+                    content: content,
+                    screen: screen,
+                    screenRectAppKit: rect,
+                    fps: fps,
+                    wantSystemAudio: wantSys,
+                    wantMic: wantMic
+                )
             } catch {
                 await handleFailure(error.localizedDescription)
             }
@@ -863,6 +1207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         borderWindow.hide()
         statusItem?.button?.image = busyIcon
         statusItem?.button?.toolTip = "Saving…"
+        rebuildMenu()
 
         let (url, err) = await rec.stop()
         recorder = nil
@@ -881,7 +1226,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let savedURL = url else { return }
         lastFileURL = savedURL
 
-        // Put file URL on pasteboard so Cmd+V pastes the .mp4 into Slack, Messages, Mail, or Finder
         let pb = NSPasteboard.general
         pb.clearContents()
         let copied = pb.writeObjects([savedURL as NSURL])
@@ -933,6 +1277,8 @@ if args.count >= 3 && args[1] == "--test" {
        let w = Double(args[5]), let h = Double(args[6]) {
         testArgs.customRect = NSRect(x: x, y: y, width: w, height: h)
     }
+    if args.contains("--nosys") { testArgs.sysAudio = false }
+    if args.contains("--nomic") { testArgs.micAudio = false }
 }
 
 let app = NSApplication.shared

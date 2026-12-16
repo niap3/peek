@@ -12,9 +12,10 @@
 
 Press **Win+Shift+R** (Windows) or **Cmd+Shift+R** (macOS), drag a box (or press
 Enter / click for the whole screen), and it records at the display's own refresh
-rate with system audio. Press the shortcut again to stop — the MP4 is saved and
-copied straight to your clipboard, ready for **Ctrl+V** / **Cmd+V** into any
-chat, email, or folder.
+rate with system audio and microphone (individually toggleable from the tray /
+menu bar). Press the shortcut again to stop — the MP4 is saved and copied
+straight to your clipboard, ready for **Ctrl+V** / **Cmd+V** into any chat,
+email, or folder.
 
 ### Why it's fast
 
@@ -27,8 +28,10 @@ chat, email, or folder.
 - **Instant stop (~25–45 ms)**: Real-time hardware H.264 encoding flushes and
   finalizes fragmented MP4 in a few milliseconds and puts the file right on the
   clipboard.
-- **Exact refresh rate & system audio**: 60 fps on 60 Hz, 120 fps on 120 Hz
-  ProMotion, with gapless system audio (no microphone, no virtual audio driver).
+- **Exact refresh rate, system audio & mic**: 60 fps on 60 Hz, 120 fps on 120 Hz
+  ProMotion, with independent **System audio** and **Microphone** toggles in the
+  tray / menu bar (mixed cleanly into a single 48 kHz AAC track, persisted
+  across restarts; no virtual audio driver required).
 - **Clean & crash-safe**: The red recording frame and selector overlay are
   excluded from capture; fragmented MP4 keeps recordings playable even after a
   crash.
@@ -48,7 +51,7 @@ Foundation (GPU H.264), and WASAPI loopback.
 - **Start with Windows**: Put a shortcut to `Peek.exe` in `shell:startup`.
 - **Test mode**:
   ```cmd
-  Peek.exe --test SECONDS [X Y W H] [--anim] [--warm] [--vfr] [--dd] [--nofrag] [--noframe]
+  Peek.exe --test SECONDS [X Y W H] [--anim] [--warm] [--nosys] [--nomic] [--vfr] [--dd] [--nofrag] [--noframe]
   ```
 
 ## macOS (13 Ventura+)
@@ -70,7 +73,7 @@ NV12 + native system audio), and AVAssetWriter / VideoToolbox hardware H.264.
 - **Start at Login**: Add `mac/Peek.app` in *System Settings → General → Login Items*.
 - **Test mode**:
   ```bash
-  mac/Peek.app/Contents/MacOS/Peek --test SECONDS [X Y W H]
+  mac/Peek.app/Contents/MacOS/Peek --test SECONDS [X Y W H] [--nosys] [--nomic]
   ```
 
 ---

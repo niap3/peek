@@ -26,5 +26,7 @@
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Peek records the selected area of your screen and system audio.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Peek can record your microphone alongside system audio when enabled.</string>
 </dict>
 </plist>
