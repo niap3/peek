@@ -18,7 +18,7 @@ jobs:
       - name: Build Peek.exe
         shell: cmd
         run: |
-          build.cmd
+          call build.cmd
           copy /y Peek.exe Peek-windows-x64.exe
       - name: Upload Windows binary
         uses: actions/upload-artifact@v4
