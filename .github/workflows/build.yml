@@ -1,9 +1,14 @@
-name: Build Peek
+name: Build & Release Peek
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -12,27 +17,64 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Peek.exe
         shell: cmd
-        run: build.cmd
+        run: |
+          build.cmd
+          copy /y Peek.exe Peek-windows-x64.exe
       - name: Upload Windows binary
         uses: actions/upload-artifact@v4
         with:
           name: Peek-windows-x64
-          path: Peek.exe
+          path: Peek-windows-x64.exe
 
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build Peek.app
+      - name: Build Universal Peek.app
         run: |
           chmod +x mac/build.sh
-          ./mac/build.sh
+          ./mac/build.sh --universal
       - name: Zip Peek.app
         run: |
           cd mac
-          ditto -c -k --keepParent Peek.app Peek-macos-arm64.zip
+          ditto -c -k --keepParent Peek.app ../Peek-macos-universal.zip
       - name: Upload macOS app
         uses: actions/upload-artifact@v4
         with:
-          name: Peek-macos-arm64
-          path: mac/Peek-macos-arm64.zip
+          name: Peek-macos-universal
+          path: Peek-macos-universal.zip
+
+  release:
+    needs: [ windows, macos ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES=$(cat <<'EOF'
+          ## Peek — Instant Native Screen Recorder
+
+          ### Downloads
+          - **Windows (x64)**: `Peek-windows-x64.exe` — standalone zero-dependency executable (Win 10/11). Press **Win+Shift+R** to record.
+          - **macOS (Apple Silicon & Intel, macOS 13+)**: `Peek-macos-universal.zip` — unzip, drag `Peek.app` to Applications, and press **Cmd+Shift+R** to record (ad-hoc signed; right-click → Open on first launch if Gatekeeper prompts).
+
+          ### Highlights
+          - Instant live translucent selector (< 2 ms)
+          - ~20 ms start latency via startup pre-warming + speculative capture & GPU NV12 pipeline
+          - ~25–45 ms stop latency with hardware H.264 fragmented MP4 & automatic clipboard copy (`Ctrl+V` / `Cmd+V`)
+          - Native system audio loopback (WASAPI on Windows, ScreenCaptureKit on macOS)
+          EOF
+          )
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* --title "Peek $TAG" --notes "$NOTES" --repo "$GITHUB_REPOSITORY"
+          fi
