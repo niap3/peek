@@ -377,6 +377,23 @@ struct WgcFrameHandler : WF::ITypedEventHandler<WGC::Direct3D11CaptureFramePool*
     }
 };
 
+// Creates the GPU crop + BGRA->NV12 processor (~20-60ms). The output size only describes the content;
+// the real crop and target size are set per recording, so a monitor-sized one fits any selection.
+static bool CreateConverter(int srcW, int srcH, int dstW, int dstH,
+                            ComPtr<ID3D11VideoProcessorEnumerator>& vpenum, ComPtr<ID3D11VideoProcessor>& vp) {
+    ComPtr<ID3D11VideoDevice> vdev;
+    if (FAILED(g_engine.d3dDev.As(&vdev))) return false;
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc = {};
+    cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cdesc.InputWidth = (UINT)srcW;
+    cdesc.InputHeight = (UINT)srcH;
+    cdesc.OutputWidth = (UINT)dstW;
+    cdesc.OutputHeight = (UINT)dstH;
+    cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    return SUCCEEDED(vdev->CreateVideoProcessorEnumerator(&cdesc, &vpenum)) &&
+           SUCCEEDED(vdev->CreateVideoProcessor(vpenum.Get(), 0, &vp));
+}
+
 // ── Pre-warmed WGC Capture Session (speculatively started on Win+Shift+R!) ───
 
 struct WgcSession {
@@ -392,6 +409,8 @@ struct WgcSession {
     std::mutex                                frameMtx;
     ComPtr<ID3D11Texture2D>                   latestFullTex; // full monitor BGRA texture
     uint64_t                                  frameSeq = 0;
+    ComPtr<ID3D11VideoProcessorEnumerator>    vpenum;        // converter prepared for this monitor
+    ComPtr<ID3D11VideoProcessor>              vp;
     std::condition_variable                   frameCv;
 
     // Optional VFR callback invoked when a new frame arrives during recording
@@ -531,6 +550,8 @@ struct WgcSession {
         pool.Reset();
         item.Reset();
         latestFullTex.Reset();
+        vp.Reset();
+        vpenum.Reset();
     }
 
     ~WgcSession() { Stop(); }
@@ -689,6 +710,241 @@ struct WasapiCapture {
     ~WasapiCapture() { Stop(); }
 };
 
+// ── Encoder Creation & Hotkey-Time Preparation ───────────────────────────────
+
+struct EncoderConfig {
+    int  w = 0, h = 0, fps = 60;
+    bool nv12 = true;
+    bool fragmented = true;
+    bool audio = false;
+};
+
+struct Encoder {
+    ComPtr<IMFSinkWriter> writer;
+    DWORD vStream = 0, aStream = 0;
+    bool  hasAudio = false;
+};
+
+static bool CreateEncoder(const EncoderConfig& cfg, const std::wstring& path, Encoder& enc, std::string& errorMsg) {
+    const int w = cfg.w, h = cfg.h;
+    bool isHd = (w >= 1280 || h >= 720);
+
+    ComPtr<IMFAttributes> attr;
+    MFCreateAttributes(&attr, 8);
+    attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, g_engine.dxgiMgr.Get());
+    attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    attr->SetUINT32(MF_LOW_LATENCY, TRUE);
+    attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    attr->SetGUID(MF_TRANSCODE_CONTAINERTYPE,
+        cfg.fragmented ? MFTranscodeContainerType_FMPEG4 : MFTranscodeContainerType_MPEG4);
+
+    HRESULT hr = MFCreateSinkWriterFromURL(path.c_str(), nullptr, attr.Get(), &enc.writer);
+    if (FAILED(hr)) {
+        char buf[96]; snprintf(buf, sizeof(buf), "MFCreateSinkWriterFromURL failed (0x%08X)", hr);
+        errorMsg = buf;
+        return false;
+    }
+
+    // Video output: H.264 High profile, quality mode (80), exact fps
+    uint64_t pixelsPerSec = (uint64_t)w * (uint64_t)h * (uint64_t)cfg.fps;
+    UINT32 avgBitrate = (UINT32)std::min<uint64_t>(40000000ULL, std::max<uint64_t>(4000000ULL, pixelsPerSec / 12ULL));
+
+    ComPtr<IMFMediaType> vOut;
+    MFCreateMediaType(&vOut);
+    vOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    vOut->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    vOut->SetUINT32(MF_MT_AVG_BITRATE, avgBitrate);
+    vOut->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    vOut->SetUINT32(MF_MT_YUV_MATRIX, isHd ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601);
+    vOut->SetUINT32(MF_MT_VIDEO_PRIMARIES, isHd ? MFVideoPrimaries_BT709 : MFVideoPrimaries_SMPTE170M);
+    vOut->SetUINT32(MF_MT_TRANSFER_FUNCTION, isHd ? MFVideoTransFunc_709 : MFVideoTransFunc_709);
+    vOut->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    MFSetAttributeSize(vOut.Get(), MF_MT_FRAME_SIZE, w, h);
+    MFSetAttributeRatio(vOut.Get(), MF_MT_FRAME_RATE, cfg.fps, 1);
+    MFSetAttributeRatio(vOut.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    vOut->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+
+    hr = enc.writer->AddStream(vOut.Get(), &enc.vStream);
+    if (FAILED(hr)) {
+        char buf[96]; snprintf(buf, sizeof(buf), "AddStream(H264) failed (0x%08X)", hr);
+        errorMsg = buf;
+        return false;
+    }
+
+    ComPtr<IMFAttributes> encParams;
+    MFCreateAttributes(&encParams, 4);
+    encParams->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality);
+    encParams->SetUINT32(CODECAPI_AVEncCommonQuality, 80);
+
+    ComPtr<IMFMediaType> vIn;
+    MFCreateMediaType(&vIn);
+    vIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    vIn->SetGUID(MF_MT_SUBTYPE, cfg.nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+    vIn->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (cfg.nv12) {
+        vIn->SetUINT32(MF_MT_YUV_MATRIX, isHd ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601);
+        vIn->SetUINT32(MF_MT_VIDEO_PRIMARIES, isHd ? MFVideoPrimaries_BT709 : MFVideoPrimaries_SMPTE170M);
+        vIn->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        vIn->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    }
+    MFSetAttributeSize(vIn.Get(), MF_MT_FRAME_SIZE, w, h);
+    MFSetAttributeRatio(vIn.Get(), MF_MT_FRAME_RATE, cfg.fps, 1);
+    MFSetAttributeRatio(vIn.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+    hr = enc.writer->SetInputMediaType(enc.vStream, vIn.Get(), encParams.Get());
+    if (FAILED(hr)) hr = enc.writer->SetInputMediaType(enc.vStream, vIn.Get(), nullptr);
+    if (FAILED(hr)) {
+        char buf[96]; snprintf(buf, sizeof(buf), "SetInputMediaType failed (0x%08X)", hr);
+        errorMsg = buf;
+        return false;
+    }
+
+    // Audio stream: AAC 192kbps Stereo
+    enc.hasAudio = false;
+    if (cfg.audio) {
+        const UINT32 rate = kMixSampleRate;
+        ComPtr<IMFMediaType> aOut, aIn;
+        MFCreateMediaType(&aOut);
+        aOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        aOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        aOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        aOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+        aOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+        aOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000); // 192 kbps
+        if (SUCCEEDED(enc.writer->AddStream(aOut.Get(), &enc.aStream))) {
+            MFCreateMediaType(&aIn);
+            aIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            aIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+            aIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            aIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+            aIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+            aIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+            aIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4);
+            if (SUCCEEDED(enc.writer->SetInputMediaType(enc.aStream, aIn.Get(), nullptr))) {
+                enc.hasAudio = true;
+            }
+        }
+    }
+
+    hr = enc.writer->BeginWriting();
+    if (FAILED(hr)) {
+        char buf[96]; snprintf(buf, sizeof(buf), "BeginWriting failed (0x%08X)", hr);
+        errorMsg = buf;
+        return false;
+    }
+    return true;
+}
+
+// Creating the hardware encoder costs ~0.3-0.5s (occasionally >1s) every time, and its size is
+// fixed at creation. So the whole-screen encoder is built while the selector is open: recording
+// the whole screen then uses it as is, and any other selection discards it.
+struct PreparedEncoder {
+    HMONITOR      mon = nullptr;
+    EncoderConfig cfg;
+    std::wstring  path;
+
+    // Called by the recording's encoder thread. Waits for creation to finish; false means the caller
+    // must create its own encoder (creation failed, or audio / pixel format turned out different).
+    bool Take(bool nv12, bool audio, Encoder& out) {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [this] { return created; });
+        released = true;
+        cv.notify_all();
+        if (ok && cfg.nv12 == nv12 && cfg.audio == audio) {
+            out = std::move(enc);
+            return true;
+        }
+        enc = Encoder();
+        DeleteFileW(path.c_str());
+        return false;
+    }
+
+    // No-op once taken. Never blocks: the worker thread frees the encoder and deletes its file.
+    void Abandon() {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (released) return;
+        released = abandoned = true;
+        cv.notify_all();
+    }
+
+    void Work() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        int64_t t0 = QpcNow();
+        Encoder e;
+        std::string err;
+        bool good = false;
+        bool skip;
+        { std::lock_guard<std::mutex> lk(mtx); skip = abandoned; }
+        if (!skip && g_engine.EnsureInitialized()) {
+            good = CreateEncoder(cfg, path, e, err);
+            Logf("encoder prepared %dx%d %.1fms%s%s", cfg.w, cfg.h, QpcToMs(QpcNow() - t0), good ? "" : " FAILED ", err.c_str());
+        }
+        bool cleanup;
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            enc = std::move(e);
+            ok = good;
+            created = true;
+            cv.notify_all();
+            cv.wait(lk, [this] { return released; });
+            cleanup = abandoned;
+        }
+        if (cleanup) {
+            enc = Encoder();
+            if (!skip) DeleteFileW(path.c_str());
+        }
+        CoUninitialize();
+    }
+
+private:
+    std::mutex              mtx;
+    std::condition_variable cv;
+    Encoder                 enc;
+    bool created = false, ok = false, released = false, abandoned = false;
+};
+
+// UI-thread owner of the current PreparedEncoder. Nothing here but Shutdown() waits for the encoder.
+class EncoderPrewarm {
+public:
+    void Begin(HMONITOR mon, const EncoderConfig& cfg, const std::wstring& path) {
+        Abandon();
+        current = std::make_shared<PreparedEncoder>();
+        current->mon = mon;
+        current->cfg = cfg;
+        current->path = path;
+        // The new worker joins the previous one, so the UI thread never has to.
+        auto prev = std::make_shared<std::thread>(std::move(worker));
+        worker = std::thread([p = current, prev]() {
+            if (prev->joinable()) prev->join();
+            p->Work();
+        });
+    }
+
+    // Hands over the prepared encoder if it fits this recording, otherwise discards it.
+    std::shared_ptr<PreparedEncoder> Claim(HMONITOR mon, int w, int h, int fps, bool fragmented) {
+        if (current && current->mon == mon && current->cfg.w == w && current->cfg.h == h &&
+            current->cfg.fps == fps && current->cfg.fragmented == fragmented) {
+            return std::move(current);
+        }
+        Abandon();
+        return nullptr;
+    }
+
+    void Abandon() {
+        if (current) current->Abandon();
+        current.reset();
+    }
+
+    void Shutdown() {
+        Abandon();
+        if (worker.joinable()) worker.join();
+    }
+
+private:
+    std::shared_ptr<PreparedEncoder> current;
+    std::thread                      worker;
+};
+
 // ── Speculative Pre-Warm Bundle (started the instant Win+Shift+R is pressed) ─
 // WGC, System Audio, and Mic start on 3 SEPARATE threads so clicking/Enter
 // fast NEVER waits on audio initialization!
@@ -715,6 +971,7 @@ struct SpeculativeWarm {
             if (!cancel) {
                 std::unique_ptr<WgcSession> w(new WgcSession());
                 if (w->Start(targetMon)) {
+                    CreateConverter(w->monW, w->monH, w->monW, w->monH, w->vpenum, w->vp);
                     std::lock_guard<std::mutex> lk(mtx);
                     if (cancel) w->Stop();
                     else wgc = std::move(w);
@@ -826,6 +1083,7 @@ struct RecordingSession {
     std::unique_ptr<WgcSession>    wgc;
     std::unique_ptr<WasapiCapture> sysAudio;
     std::unique_ptr<WasapiCapture> micAudio;
+    std::shared_ptr<PreparedEncoder> prepared; // set when the whole-screen encoder fits
 
     // Optional DXGI Desktop Duplication (--dd)
     ComPtr<IDXGIOutputDuplication> ddDupl;
@@ -845,6 +1103,9 @@ struct RecordingSession {
     std::mutex            poolMtx;
     std::vector<PoolSlot> texPool;
     size_t                maxPoolSlots = 48;
+    size_t                basePoolSlots = 24;
+    bool                  poolTrimmed = false;
+    std::atomic<bool>     startupDrained{false}; // encoder is up and has caught up with the backlog
 
     // Inter-thread queues (Capture/Audio -> Async Encoder)
     std::mutex              qMtx;
@@ -870,15 +1131,12 @@ struct RecordingSession {
 
     bool InitVideoProcessor(int srcW, int srcH, int dstW, int dstH) {
         if (FAILED(g_engine.d3dDev.As(&vdev)) || FAILED(g_engine.d3dCtx.As(&vctx))) return false;
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc = {};
-        cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        cdesc.InputWidth = (UINT)srcW;
-        cdesc.InputHeight = (UINT)srcH;
-        cdesc.OutputWidth = (UINT)dstW;
-        cdesc.OutputHeight = (UINT)dstH;
-        cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-        if (FAILED(vdev->CreateVideoProcessorEnumerator(&cdesc, &vpenum))) return false;
-        if (FAILED(vdev->CreateVideoProcessor(vpenum.Get(), 0, &vp))) return false;
+        if (!opts.useDesktopDuplication && wgc && wgc->vp) {
+            vpenum = std::move(wgc->vpenum);
+            vp = std::move(wgc->vp);
+        } else if (!CreateConverter(srcW, srcH, dstW, dstH, vpenum, vp)) {
+            return false;
+        }
 
         // Crop directly inside the single GPU Blt pass!
         RECT srcRc = { opts.relRect.left, opts.relRect.top, opts.relRect.right, opts.relRect.bottom };
@@ -905,6 +1163,17 @@ struct RecordingSession {
 
     PoolSlot* AcquirePoolSlot() {
         std::lock_guard<std::mutex> lk(poolMtx);
+        // Once the encoder has caught up, hand the startup backlog's extra VRAM back (one slot per
+        // frame, once per recording so steady-state growth never thrashes).
+        if (!poolTrimmed && startupDrained) {
+            if (texPool.size() <= basePoolSlots) {
+                poolTrimmed = true;
+            } else {
+                ID3D11Texture2D* t = texPool.back().tex.Get();
+                t->AddRef();
+                if (t->Release() == 1) texPool.pop_back();
+            }
+        }
         for (auto& s : texPool) {
             s.tex->AddRef();
             ULONG rc = s.tex->Release();
@@ -995,7 +1264,6 @@ struct RecordingSession {
     std::mutex              audioReadyMtx;
     std::condition_variable audioReadyCv;
     bool                    audioReady = false;
-    UINT32                  audioRate = 48000;
     bool                    audioEnabled = false;
 
     bool Start(const RecordingOptions& ro, SpeculativeWarm* warm, HWND cbHwnd) {
@@ -1058,13 +1326,14 @@ struct RecordingSession {
         }
         useNv12Pool = InitVideoProcessor(srcW, srcH, dstW, dstH);
 
-        // VRAM-budgeted pool cap (~256 MB max VRAM) + pre-allocate initial 16 slots BEFORE
-        // starting EncoderLoop so VideoLoop never contends on CreateTexture2D during MFT init!
+        // The pool must hold every frame captured until the encoder is ready, so allow ~2s of frames
+        // (max 512 MB, allocated only as needed and trimmed once the encoder catches up). Pre-allocate
+        // the first slots BEFORE EncoderLoop so VideoLoop never contends on CreateTexture2D during MFT init!
         size_t bytesPerFrame = useNv12Pool
             ? ((size_t)dstW * (size_t)dstH * 3 / 2)
             : ((size_t)dstW * (size_t)dstH * 4);
-        maxPoolSlots = std::min<size_t>(64, std::max<size_t>(16, (256ULL * 1024 * 1024) / std::max<size_t>(1, bytesPerFrame)));
-        size_t preAlloc = std::min<size_t>(maxPoolSlots, 24);
+        maxPoolSlots = std::min<size_t>((size_t)opts.fps * 2, std::max<size_t>(16, (512ULL * 1024 * 1024) / std::max<size_t>(1, bytesPerFrame)));
+        const size_t preAlloc = basePoolSlots = std::min<size_t>(maxPoolSlots, 24);
         texPool.reserve(maxPoolSlots);
         for (size_t i = 0; i < preAlloc; i++) {
             int w = dstW, h = dstH;
@@ -1120,6 +1389,7 @@ struct RecordingSession {
         if (wgc) { wgc->Stop(); wgc.reset(); }
         if (sysAudio) { sysAudio->Stop(); sysAudio.reset(); }
         if (micAudio) { micAudio->Stop(); micAudio.reset(); }
+        if (prepared) { prepared->Abandon(); prepared.reset(); } // no-op if the encoder thread took it
         cachedPiv.Reset();
         cachedPivTex = nullptr;
         vp.Reset();
@@ -1306,7 +1576,6 @@ private:
         {
             std::lock_guard<std::mutex> lk(audioReadyMtx);
             audioEnabled = anyAudio;
-            audioRate = kMixSampleRate;
             audioReady = true;
         }
         audioReadyCv.notify_all();
@@ -1397,117 +1666,6 @@ private:
         qCv.notify_all();
     }
 
-    bool SetupSinkWriter(ComPtr<IMFSinkWriter>& writer, DWORD& vStream, DWORD& aStream, bool& hasAudio) {
-        int w = opts.relRect.right - opts.relRect.left;
-        int h = opts.relRect.bottom - opts.relRect.top;
-        bool isHd = (w >= 1280 || h >= 720);
-
-        ComPtr<IMFAttributes> attr;
-        MFCreateAttributes(&attr, 8);
-        attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, g_engine.dxgiMgr.Get());
-        attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-        attr->SetUINT32(MF_LOW_LATENCY, TRUE);
-        attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-        attr->SetGUID(MF_TRANSCODE_CONTAINERTYPE,
-            opts.fragmented ? MFTranscodeContainerType_FMPEG4 : MFTranscodeContainerType_MPEG4);
-
-        HRESULT hr = MFCreateSinkWriterFromURL(opts.outputPath.c_str(), nullptr, attr.Get(), &writer);
-        if (FAILED(hr)) {
-            char buf[96]; snprintf(buf, sizeof(buf), "MFCreateSinkWriterFromURL failed (0x%08X)", hr);
-            errorMsg = buf;
-            return false;
-        }
-
-        // Video output: H.264 High profile, quality mode (80), exact fps
-        uint64_t pixelsPerSec = (uint64_t)w * (uint64_t)h * (uint64_t)opts.fps;
-        UINT32 avgBitrate = (UINT32)std::min<uint64_t>(40000000ULL, std::max<uint64_t>(4000000ULL, pixelsPerSec / 12ULL));
-
-        ComPtr<IMFMediaType> vOut;
-        MFCreateMediaType(&vOut);
-        vOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        vOut->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        vOut->SetUINT32(MF_MT_AVG_BITRATE, avgBitrate);
-        vOut->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        vOut->SetUINT32(MF_MT_YUV_MATRIX, isHd ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601);
-        vOut->SetUINT32(MF_MT_VIDEO_PRIMARIES, isHd ? MFVideoPrimaries_BT709 : MFVideoPrimaries_SMPTE170M);
-        vOut->SetUINT32(MF_MT_TRANSFER_FUNCTION, isHd ? MFVideoTransFunc_709 : MFVideoTransFunc_709);
-        vOut->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-        MFSetAttributeSize(vOut.Get(), MF_MT_FRAME_SIZE, w, h);
-        MFSetAttributeRatio(vOut.Get(), MF_MT_FRAME_RATE, opts.fps, 1);
-        MFSetAttributeRatio(vOut.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        vOut->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
-
-        hr = writer->AddStream(vOut.Get(), &vStream);
-        if (FAILED(hr)) {
-            char buf[96]; snprintf(buf, sizeof(buf), "AddStream(H264) failed (0x%08X)", hr);
-            errorMsg = buf;
-            return false;
-        }
-
-        ComPtr<IMFAttributes> encParams;
-        MFCreateAttributes(&encParams, 4);
-        encParams->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality);
-        encParams->SetUINT32(CODECAPI_AVEncCommonQuality, 80);
-
-        ComPtr<IMFMediaType> vIn;
-        MFCreateMediaType(&vIn);
-        vIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        vIn->SetGUID(MF_MT_SUBTYPE, useNv12Pool ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
-        vIn->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        if (useNv12Pool) {
-            vIn->SetUINT32(MF_MT_YUV_MATRIX, isHd ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601);
-            vIn->SetUINT32(MF_MT_VIDEO_PRIMARIES, isHd ? MFVideoPrimaries_BT709 : MFVideoPrimaries_SMPTE170M);
-            vIn->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
-            vIn->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-        }
-        MFSetAttributeSize(vIn.Get(), MF_MT_FRAME_SIZE, w, h);
-        MFSetAttributeRatio(vIn.Get(), MF_MT_FRAME_RATE, opts.fps, 1);
-        MFSetAttributeRatio(vIn.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
-        hr = writer->SetInputMediaType(vStream, vIn.Get(), encParams.Get());
-        if (FAILED(hr)) hr = writer->SetInputMediaType(vStream, vIn.Get(), nullptr);
-        if (FAILED(hr)) {
-            char buf[96]; snprintf(buf, sizeof(buf), "SetInputMediaType failed (0x%08X)", hr);
-            errorMsg = buf;
-            return false;
-        }
-
-        // Audio stream: AAC 192kbps Stereo
-        hasAudio = false;
-        if (audioEnabled) {
-            UINT32 rate = audioRate;
-            ComPtr<IMFMediaType> aOut, aIn;
-            MFCreateMediaType(&aOut);
-            aOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            aOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-            aOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            aOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
-            aOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
-            aOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000); // 192 kbps
-            if (SUCCEEDED(writer->AddStream(aOut.Get(), &aStream))) {
-                MFCreateMediaType(&aIn);
-                aIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-                aIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-                aIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-                aIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
-                aIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
-                aIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
-                aIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4);
-                if (SUCCEEDED(writer->SetInputMediaType(aStream, aIn.Get(), nullptr))) {
-                    hasAudio = true;
-                }
-            }
-        }
-
-        hr = writer->BeginWriting();
-        if (FAILED(hr)) {
-            char buf[96]; snprintf(buf, sizeof(buf), "BeginWriting failed (0x%08X)", hr);
-            errorMsg = buf;
-            return false;
-        }
-        return true;
-    }
-
     void EncoderLoop() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         int64_t tInit0 = QpcNow();
@@ -1518,18 +1676,29 @@ private:
             audioReadyCv.wait(lk, [this] { return audioReady; });
         }
 
-        ComPtr<IMFSinkWriter> writer;
-        DWORD vStream = 0, aStream = 0;
-        bool hasAudio = false;
+        Encoder enc;
+        const bool usedPrepared = prepared && prepared->Take(useNv12Pool, audioEnabled, enc);
+        EncoderConfig cfg;
+        cfg.w = opts.relRect.right - opts.relRect.left;
+        cfg.h = opts.relRect.bottom - opts.relRect.top;
+        cfg.fps = opts.fps;
+        cfg.nv12 = useNv12Pool;
+        cfg.fragmented = opts.fragmented;
+        cfg.audio = audioEnabled;
 
-        if (!SetupSinkWriter(writer, vStream, aStream, hasAudio)) {
+        if (!usedPrepared && !CreateEncoder(cfg, opts.outputPath, enc, errorMsg)) {
             stopping = true;
             Logf("encoder setup failed: %s", errorMsg.c_str());
             CoUninitialize();
             if (notifyHwnd) PostMessageW(notifyHwnd, WM_APP_RECORD_DONE, 0, 0);
             return;
         }
-        Logf("encoder ready %.1fms (buffered=%zu)", QpcToMs(QpcNow() - tInit0), vQueue.size());
+        ComPtr<IMFSinkWriter>& writer = enc.writer;
+        const DWORD vStream = enc.vStream, aStream = enc.aStream;
+        const bool hasAudio = enc.hasAudio;
+        size_t buffered;
+        { std::lock_guard<std::mutex> lk(qMtx); buffered = vQueue.size(); }
+        Logf("encoder ready %.1fms (buffered=%zu%s)", QpcToMs(QpcNow() - tInit0), buffered, usedPrepared ? " prepared" : "");
 
         while (true) {
             QueuedVideo qv;
@@ -1556,6 +1725,7 @@ private:
                 } else if (!aQueue.empty()) {
                     qa = std::move(aQueue.front()); aQueue.pop_front(); doAudio = true;
                 }
+                if (vQueue.empty()) startupDrained = true;
             }
 
             if (doVideo && qv.tex) {
@@ -2135,6 +2305,7 @@ public:
     PillWindow      pill;
     SelectorOverlay selector;
     SpeculativeWarm warm;
+    EncoderPrewarm  encoderPrewarm;
     std::unique_ptr<RecordingSession> session;
     bool finishing = false;
     std::wstring lastFile;
@@ -2179,6 +2350,7 @@ public:
                 StartRecording(chosen);
             } else {
                 warm.Cancel();
+                encoderPrewarm.Abandon();
             }
         };
 
@@ -2228,6 +2400,7 @@ public:
             session->JoinAll();
             session.reset();
         }
+        encoderPrewarm.Shutdown();
         if (hotkeyRegistered) UnregisterHotKey(hwnd, HOTKEY_ID);
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyIcon(idleIcon);
@@ -2269,9 +2442,37 @@ private:
         GetCursorPos(&pt);
         HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         warm.Begin(hm, recordSystemAudio, recordMic);
+        PrepareEncoder(hm);
 
         selector.Open();
         Logf("selector open %.1fms", QpcToMs(QpcNow() - t0));
+    }
+
+    static std::wstring MakeOutputPath() {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wchar_t stem[128];
+        swprintf_s(stem, L"Peek %04u-%02u-%02u at %02u.%02u.%02u",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        std::wstring fullPath = g_outFolder + L"\\" + stem + L".mp4";
+        for (int dup = 2; GetFileAttributesW(fullPath.c_str()) != INVALID_FILE_ATTRIBUTES && dup < 100; dup++) {
+            fullPath = g_outFolder + L"\\" + stem + L" (" + std::to_wstring(dup) + L").mp4";
+        }
+        return fullPath;
+    }
+
+    // Start building the whole-screen encoder for this monitor in the background.
+    void PrepareEncoder(HMONITOR hm) {
+        MONITORINFOEXW mi = {};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hm, &mi)) return;
+        EncoderConfig cfg;
+        cfg.w = (mi.rcMonitor.right - mi.rcMonitor.left) & ~1;
+        cfg.h = (mi.rcMonitor.bottom - mi.rcMonitor.top) & ~1;
+        cfg.fps = GetMonitorRefreshRate(mi.szDevice);
+        cfg.fragmented = test.enabled ? test.fragmented : true;
+        cfg.audio = recordSystemAudio || recordMic;
+        encoderPrewarm.Begin(hm, cfg, MakeOutputPath());
     }
 
     void StartRecording(RECT area) {
@@ -2284,6 +2485,7 @@ private:
         RECT clipped = {};
         if (!IntersectRect(&clipped, &area, &mi.rcMonitor)) {
             warm.Cancel();
+            encoderPrewarm.Abandon();
             border.Hide();
             return;
         }
@@ -2292,6 +2494,7 @@ private:
         int h = (clipped.bottom - clipped.top) & ~1;
         if (w < 16 || h < 16) {
             warm.Cancel();
+            encoderPrewarm.Abandon();
             border.Hide();
             return;
         }
@@ -2299,16 +2502,6 @@ private:
         clipped.bottom = clipped.top + h;
 
         int fps = GetMonitorRefreshRate(mi.szDevice);
-        SYSTEMTIME st;
-        GetLocalTime(&st);
-        wchar_t stem[128];
-        swprintf_s(stem, L"Peek %04u-%02u-%02u at %02u.%02u.%02u",
-            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        std::wstring fullPath = g_outFolder + L"\\" + stem + L".mp4";
-        for (int dup = 2; GetFileAttributesW(fullPath.c_str()) != INVALID_FILE_ATTRIBUTES && dup < 100; dup++) {
-            fullPath = g_outFolder + L"\\" + stem + L" (" + std::to_wstring(dup) + L").mp4";
-        }
-
         RecordingOptions ro;
         ro.hmon = hm;
         ro.relRect = {
@@ -2323,7 +2516,8 @@ private:
         ro.useDesktopDuplication = test.enabled ? test.useDD : false;
         ro.recordSystemAudio = recordSystemAudio;
         ro.recordMic = recordMic;
-        ro.outputPath = fullPath;
+        auto prepared = encoderPrewarm.Claim(hm, w, h, fps, ro.fragmented);
+        ro.outputPath = prepared ? prepared->path : MakeOutputPath();
 
         // Show RED recording border IMMEDIATELY (no amber wait!)
         if (!test.enabled || test.showFrame) {
@@ -2335,6 +2529,7 @@ private:
         SetTray(recIcon, tip);
 
         session.reset(new RecordingSession());
+        session->prepared = std::move(prepared);
         if (!session->Start(ro, &warm, hwnd)) {
             std::string err = session->errorMsg;
             session.reset();
@@ -2483,6 +2678,7 @@ private:
                 tw.join();
                 HMONITOR hm = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
                 self->warm.Begin(hm, self->recordSystemAudio, self->recordMic);
+                self->PrepareEncoder(hm);
                 Sleep(300); // simulate quick 300ms drag/click
             }
             self->StartRecording(area);
