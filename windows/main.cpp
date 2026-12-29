@@ -2186,10 +2186,11 @@ static void RunAnimationThread(std::atomic<bool>* stopFlag) {
     DestroyWindow(hw);
 }
 
-// ── Tray Icon Creation (crisp 32x32 anti-aliased dot with white ring) ────────
+// ── Tray Icon Creation (anti-aliased, drawn at the exact tray size) ──────────
 
-static HICON CreateDotIcon(BYTE r, BYTE g, BYTE b) {
-    const int S = 32;
+struct Rgba { float r, g, b, a; }; // 0-255 color, 0-1 alpha
+
+static HICON CreateIconFromShader(int S, const std::function<Rgba(int x, int y)>& shade) {
     BITMAPV5HEADER bi = {};
     bi.bV5Size = sizeof(bi);
     bi.bV5Width = S;
@@ -2208,22 +2209,14 @@ static HICON CreateDotIcon(BYTE r, BYTE g, BYTE b) {
     HBITMAP hMask = CreateBitmap(S, S, 1, 1, nullptr);
     ReleaseDC(nullptr, hdc);
 
-    const float cx = 15.5f, cy = 15.5f;
     for (int y = 0; y < S; y++) {
         for (int x = 0; x < S; x++) {
-            float dx = x - cx, dy = y - cy;
-            float dist = sqrtf(dx * dx + dy * dy);
-            float outerAlpha = std::max(0.0f, std::min(1.0f, 13.5f - dist));
-            float innerT = std::max(0.0f, std::min(1.0f, 10.5f - dist));
-            BYTE cr = (BYTE)(255.0f * (1.0f - innerT) + r * innerT);
-            BYTE cg = (BYTE)(255.0f * (1.0f - innerT) + g * innerT);
-            BYTE cb = (BYTE)(255.0f * (1.0f - innerT) + b * innerT);
-            BYTE ca = (BYTE)(outerAlpha * 255.0f);
+            const Rgba c = shade(x, y);
             // Premultiplied BGRA
-            px[y * S + x] = ((uint32_t)ca << 24) |
-                            ((uint32_t)((cr * ca) / 255) << 16) |
-                            ((uint32_t)((cg * ca) / 255) << 8) |
-                            ((uint32_t)((cb * ca) / 255));
+            px[y * S + x] = ((uint32_t)(c.a * 255.0f) << 24) |
+                            ((uint32_t)(c.r * c.a) << 16) |
+                            ((uint32_t)(c.g * c.a) << 8) |
+                            ((uint32_t)(c.b * c.a));
         }
     }
 
@@ -2235,6 +2228,50 @@ static HICON CreateDotIcon(BYTE r, BYTE g, BYTE b) {
     DeleteObject(hColor);
     DeleteObject(hMask);
     return icon;
+}
+
+static float Clamp01(float v) { return std::max(0.0f, std::min(1.0f, v)); }
+
+// Recording / saving: solid dot with a white ring.
+static HICON CreateDotIcon(BYTE r, BYTE g, BYTE b) {
+    const int S = GetSystemMetrics(SM_CXSMICON);
+    return CreateIconFromShader(S, [=](int x, int y) {
+        const float half = S / 2.0f;
+        const float dist = hypotf(x + 0.5f - half, y + 0.5f - half);
+        const float t = Clamp01(half * 0.8f - dist + 0.5f);
+        return Rgba{ 255.0f + (r - 255.0f) * t, 255.0f + (g - 255.0f) * t, 255.0f + (b - 255.0f) * t,
+                     Clamp01(half - dist) };
+    });
+}
+
+static bool TaskbarIsLight() {
+    DWORD val = 0, sz = sizeof(val);
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS && val != 0;
+}
+
+// Idle: the app icon's brackets + red dot without its dark plate, filling the whole tray slot.
+// (The plate and its margins left the glyph only half the slot, and vanished on a dark taskbar.)
+static HICON CreateIdleIcon() {
+    const int   S = GetSystemMetrics(SM_CXSMICON);
+    const float ink = TaskbarIsLight() ? 30.0f : 255.0f;
+    return CreateIconFromShader(S, [=](int x, int y) {
+        // Unit coordinates: the slot spans -1..1; symmetric, so work in one quadrant.
+        const float half = S / 2.0f;
+        const float px = fabsf(x + 0.5f - half) / half, py = fabsf(y + 0.5f - half) / half;
+        const float stroke = 0.105f, edge = 1.0f - stroke, radius = 0.42f, gap = 0.42f, dot = 0.42f;
+
+        float d; // distance to the bracket's center line
+        if (px < gap && py >= px)      d = hypotf(px - gap, py - edge);
+        else if (py < gap && px >= py) d = hypotf(px - edge, py - gap);
+        else {
+            const float qx = px - (edge - radius), qy = py - (edge - radius);
+            d = fabsf(hypotf(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - radius);
+        }
+        const float bracket = Clamp01((stroke - d) * half + 0.5f);
+        const float center  = Clamp01((dot - hypotf(px, py)) * half + 0.5f);
+        return center > 0.0f ? Rgba{ 255, 69, 58, center } : Rgba{ ink, ink, ink, bracket };
+    });
 }
 
 // ── Clipboard Helper (CF_HDROP + Preferred DropEffect = COPY) ────────────────
@@ -2335,9 +2372,7 @@ public:
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"Peek", WS_OVERLAPPED,
             0, 0, 0, 0, nullptr, nullptr, hInst, this);
 
-        idleIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_PEEK), IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
-        if (!idleIcon) idleIcon = CreateDotIcon(150, 150, 155);
+        idleIcon = CreateIdleIcon();
         recIcon  = CreateDotIcon(235, 52, 52);
         busyIcon = CreateDotIcon(240, 180, 40);
 
@@ -2638,6 +2673,15 @@ private:
         }
 
         switch (msg) {
+        case WM_SETTINGCHANGE: // light/dark taskbar switched: redraw the idle icon to match
+            if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+                HICON old = self->idleIcon;
+                self->idleIcon = CreateIdleIcon();
+                if (self->nid.hIcon == old) self->SetTray(self->idleIcon, L"Peek: Win+Shift+R");
+                DestroyIcon(old);
+            }
+            break;
+
         case WM_HOTKEY:
             if (wp == HOTKEY_ID) self->Toggle();
             return 0;
